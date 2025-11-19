@@ -1,0 +1,59 @@
+// ==UserScript==
+// @name         Gemini Compact View (缩小行间距)
+// @namespace    http://tampermonkey.net/
+// @version      1.1
+// @description  缩小 Gemini 网页版的行间距和段落间距，提供更紧凑的阅读体验。
+// @author       Gemini User
+// @match        https://gemini.google.com/*
+// @grant        GM_addStyle
+// @run-at       document-end
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // 定义CSS样式
+    // 注意：使用了 !important 来覆盖 Google 的默认样式
+    const customCSS = `
+        /* 针对普通段落文本 */
+        p {
+            line-height: 1.3 !important;       /* 修改行高，数字越小越紧凑 */
+            margin-bottom: 10px !important;    /* 修改段落之间的距离 */
+        }
+
+        /* 针对列表项 (ul, ol) */
+        li {
+            line-height: 1.3 !important;
+            margin-bottom: 4px !important;
+        }
+
+        /* 针对代码块内部 */
+        code, pre {
+            line-height: 1.3 !important;
+        }
+
+        /* 针对表格单元格 */
+        td, th {
+            padding-top: 6px !important;
+            padding-bottom: 6px !important;
+        }
+
+        /* 尝试减少大容器的留白 (可选) */
+        .conversation-container {
+            max-width: 85% !important; /* 如果您想让文字横向铺得更开，可以调整这个 */
+        }
+    `;
+
+    // 注入样式
+    // 检查 GM_addStyle 是否可用 (Violentmonkey/Tampermonkey 常见支持)
+    if (typeof GM_addStyle !== 'undefined') {
+        GM_addStyle(customCSS);
+    } else {
+        // 备用方法：创建一个 style 标签并插入 head
+        const styleNode = document.createElement('style');
+        styleNode.type = 'text/css';
+        styleNode.innerHTML = customCSS;
+        document.head.appendChild(styleNode);
+    }
+
+})();
