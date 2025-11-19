@@ -1,0 +1,488 @@
+// ==UserScript==
+// @name         AI网站公式复制Latex(定制版)
+// @namespace    http://tampermonkey.net/
+// @version      0.9.9
+// @description  修复Gemini等部分网站公式无法识别的问题。点击复制纯LaTeX，选择复制/按钮复制保留定界符($)，无UI干扰。
+// @license      MIT
+// @author       fanxing
+// @match        *://demo.fuclaude.oaifree.com/*
+// @match        *://claude.ai/*
+// @match        *://*.zhihu.com/*
+// @match        *://*.wikipedia.org/*
+// @match        *://*.chatgpt.com/*
+// @match        *://*.x.liaox.ai/*
+// @match        *://*.moonshot.cn/*
+// @match        *://*.stackexchange.com/*
+// @match        *://*.oi-wiki.org/*
+// @match        *://*.luogu.com/*
+// @match        *://*.doubao.com/*
+// @match        *://*.deepseek.com/*
+// @match        *://chat.deepseek.com/*
+// @match        *://aistudio.google.com/*
+// @match        *://gemini.google.com/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    console.log('公式复制脚本已加载 (定制版 v0.9.9)');
+
+    if (window.formulaScriptLoaded) {
+        return;
+    }
+    window.formulaScriptLoaded = true;
+
+    // Gemini专用：KaTeX Hook系统
+    const allKatexGemini = {};
+    let isGeminiKatexHooked = false;
+
+    function hookKatexRender(katexObj) {
+        if (!katexObj) return false;
+        // 1. Hook katex.render
+        if (typeof katexObj.render === 'function') {
+            const originalRender = katexObj.render;
+            katexObj.render = new Proxy(originalRender, {
+                apply: function(target, thisArg, args) {
+                    let result = target.apply(thisArg, args);
+                    if (args.length >= 2) {
+                        const latexStr = args[0];
+                        const element = args[1];
+                        const katexHtml = element.querySelector('.katex-html');
+                        if (element instanceof Element && katexHtml !== null) {
+                            allKatexGemini[katexHtml.outerHTML] = latexStr;
+                            allKatexGemini[element.innerHTML] = latexStr;
+                        }
+                    }
+                    return result;
+                }
+            });
+        }
+        // 2. Hook katex.renderToString
+        if (typeof katexObj.renderToString === 'function') {
+            const originalRenderToString = katexObj.renderToString;
+            katexObj.renderToString = new Proxy(originalRenderToString, {
+                apply: function(target, thisArg, args) {
+                    const resultHtml = target.apply(thisArg, args);
+                    if (args.length >= 1 && typeof resultHtml === 'string') {
+                        const latexStr = args[0];
+                        allKatexGemini[resultHtml] = latexStr;
+                        try {
+                            const tempDiv = document.createElement('div');
+                            tempDiv.innerHTML = resultHtml;
+                            allKatexGemini[tempDiv.innerHTML] = latexStr;
+                            if (tempDiv.firstElementChild) {
+                                allKatexGemini[tempDiv.firstElementChild.outerHTML] = latexStr;
+                            }
+                        } catch(e) {}
+                    }
+                    return resultHtml;
+                }
+            });
+        }
+        return true;
+    }
+
+    function setupGeminiKatexHook() {
+        if (isGeminiKatexHooked) return;
+        if (window.katex) {
+            isGeminiKatexHooked = hookKatexRender(window.katex);
+            return;
+        }
+        let originalKatex = window.katex;
+        Object.defineProperty(window, 'katex', {
+            set: function(newKatex) {
+                originalKatex = newKatex;
+                if (!isGeminiKatexHooked) {
+                    isGeminiKatexHooked = hookKatexRender(originalKatex);
+                }
+                return originalKatex;
+            },
+            get: function() {
+                return originalKatex;
+            },
+            configurable: true
+        });
+    }
+
+    // 只有在选择复制时使用，需要加上定界符
+    function katexReplaceWithTexGemini(fragment) {
+        const katexHtml = fragment.querySelectorAll('.katex-html');
+        for (let i = 0; i < katexHtml.length; i++) {
+            const element = katexHtml[i];
+            const texSource = document.createElement('annotation');
+            let latexStr = null;
+
+            if (allKatexGemini[element.outerHTML]) {
+                latexStr = allKatexGemini[element.outerHTML];
+            } else if (element.parentElement && allKatexGemini[element.parentElement.outerHTML]) {
+                latexStr = allKatexGemini[element.parentElement.outerHTML];
+            }
+
+            if (!latexStr) {
+                const dataMathNode = element.closest('[data-math]');
+                if (dataMathNode) {
+                    latexStr = dataMathNode.getAttribute('data-math');
+                }
+            }
+
+            if (!latexStr) {
+                const parentKatex = element.closest('.katex');
+                if (parentKatex) {
+                    const annotation = parentKatex.querySelector('annotation[encoding="application/x-tex"]');
+                    if (annotation) latexStr = annotation.textContent;
+                }
+            }
+
+            if (latexStr) {
+                const isDisplayMode = element.closest('.katex-display') ||
+                                     element.closest('.math-block');
+
+                // 选择复制时，恢复定界符，方便Markdown使用
+                if (isDisplayMode) {
+                    texSource.textContent = `\n$$\n${latexStr}\n$$\n`;
+                } else {
+                    texSource.textContent = `$${latexStr}$`;
+                }
+
+                if (element.replaceWith) {
+                    element.replaceWith(texSource);
+                } else if (element.parentNode) {
+                    element.parentNode.replaceChild(texSource, element);
+                }
+            }
+        }
+        return fragment;
+    }
+
+    function closestKatex(node) {
+        const element = (node instanceof Element ? node : node.parentElement);
+        return element && element.closest('.katex');
+    }
+
+    async function setClipboardToPlainText(text) {
+        try {
+            if (navigator.clipboard && window.ClipboardItem) {
+                const blob = new Blob([text], { type: 'text/plain' });
+                const data = new ClipboardItem({ 'text/plain': blob });
+                await navigator.clipboard.write([data]);
+                return true;
+            }
+        } catch (err) {}
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch (err) {}
+        return false;
+    }
+
+    function getTarget(url) {
+        let target = { elementSelector: '', getLatexString: null, isDisplayMode: null }
+
+        function isDisplayModeFormula(element) {
+            if (element.classList.contains('math-display') || element.closest('.math-display')) return true;
+            if (element.classList.contains('katex-display') || element.closest('.katex-display')) return true;
+            if (element.closest('.ds-markdown-math')) return true;
+            if (element.tagName === 'MS-KATEX' && !element.classList.contains('inline')) return true;
+            if (element.closest('ms-katex') && !element.closest('ms-katex').classList.contains('inline')) return true;
+            if (element.closest('.math-block')) return true;
+            return false;
+        }
+
+        function formatLatex(input, isDisplayMode) {
+            if (!input) return null;
+            input = input.trim();
+            while (input.endsWith(' ') || input.endsWith('\\')) input = input.slice(0, -1).trim();
+
+            // 移除已有的定界符，得到纯公式内容
+            if (input.startsWith('$') && input.endsWith('$')) {
+                if (input.startsWith('$$') && input.endsWith('$$')) input = input.slice(2, -2).trim();
+                else input = input.slice(1, -1).trim();
+            }
+            if ((input.startsWith('\\(') && input.endsWith('\\)')) || (input.startsWith('\\[') && input.endsWith('\\]'))) {
+                input = input.slice(2, -2).trim();
+            }
+
+            // 返回纯文本，不在此处添加定界符
+            // 定界符将在具体的使用场景（点击 vs 选择）中决定是否添加
+            return input;
+        }
+
+        // Claude
+        if (url.includes('claude.ai') || url.includes('fuclaude.oaifree.com')) {
+            target.elementSelector = 'span.katex, span.math-inline, span.math-display, div.math-display';
+            target.getLatexString = (element) => {
+                const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
+                const isDisplay = isDisplayModeFormula(element);
+                return annotation ? formatLatex(annotation.textContent, isDisplay) : null;
+            };
+            target.isDisplayMode = isDisplayModeFormula;
+            return target;
+        }
+        // Gemini
+        else if (url.includes('gemini.google.com')) {
+            target.elementSelector = 'span.katex, span.katex-html, .katex-html, span.math-inline, div.math-block, div.math-block span.katex, span.math-display';
+            target.getLatexString = (element) => {
+                let latexStr = null;
+                const katexHtml = element.classList.contains('katex-html') ? element : element.querySelector('.katex-html');
+                if (katexHtml && allKatexGemini[katexHtml.outerHTML]) {
+                    latexStr = allKatexGemini[katexHtml.outerHTML];
+                } else if (allKatexGemini[element.outerHTML]) {
+                     latexStr = allKatexGemini[element.outerHTML];
+                }
+                if (!latexStr) {
+                    const dataMathNode = element.closest('[data-math]');
+                    if (dataMathNode) {
+                        latexStr = dataMathNode.getAttribute('data-math');
+                    }
+                }
+                if (!latexStr) {
+                     const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
+                     if (annotation) latexStr = annotation.textContent;
+                }
+                if (!latexStr) {
+                     const dataTex = element.getAttribute('data-tex') || element.getAttribute('aria-label');
+                     if (dataTex && (dataTex.includes('\\') || dataTex.includes('$'))) {
+                         latexStr = dataTex;
+                     }
+                }
+                if (latexStr) {
+                    const isDisplay = isDisplayModeFormula(element);
+                    return formatLatex(latexStr, isDisplay);
+                }
+                return null;
+            };
+            target.isDisplayMode = isDisplayModeFormula;
+            return target;
+        }
+        // Google AI Studio
+        else if (url.includes('aistudio.google.com')) {
+            target.elementSelector = 'ms-katex, span.katex, span.math-inline, span.math-display, div.math-display';
+            target.getLatexString = (element) => {
+                const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
+                const isDisplay = isDisplayModeFormula(element);
+                return annotation ? formatLatex(annotation.textContent, isDisplay) : null;
+            };
+            target.isDisplayMode = isDisplayModeFormula;
+            return target;
+        }
+        // Doubao
+        else if (url.includes('doubao.com')) {
+            target.elementSelector = 'span.container-rkuXQi, span.katex, span.math-inline, span.math-display';
+            target.getLatexString = (element) => {
+                const container = element.closest('.container-rkuXQi') || element;
+                const customCopyText = container.getAttribute('data-custom-copy-text') || element.getAttribute('data-custom-copy-text');
+                if (customCopyText) {
+                    const isDisplay = !!(container.querySelector('.katex-display') || element.closest('.katex-display')) ||
+                                      container.classList.contains('math-display') ||
+                                      (!container.classList.contains('math-inline') && !element.classList.contains('math-inline'));
+                    return formatLatex(customCopyText, isDisplay);
+                }
+                const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
+                const isDisplay = isDisplayModeFormula(element);
+                return annotation ? formatLatex(annotation.textContent, isDisplay) : null;
+            };
+            target.isDisplayMode = (element) => !!(element.querySelector && element.querySelector('.katex-display')) ||
+                                               !!element.closest('.katex-display');
+            return target;
+        }
+        // Zhihu
+        else if (url.includes('zhihu.com')) {
+            target.elementSelector = 'span.ztext-math';
+            target.getLatexString = (element) => {
+                const isDisplay = element.classList.contains('ztext-math-block');
+                return formatLatex(element.getAttribute('data-tex'), isDisplay);
+            };
+            target.isDisplayMode = (element) => element.classList.contains('ztext-math-block');
+            return target;
+        }
+
+        target.elementSelector = 'span.katex, span.math';
+        target.getLatexString = (element) => {
+            const annotation = element.querySelector('annotation[encoding="application/x-tex"]');
+            const isDisplay = isDisplayModeFormula(element);
+            return annotation ? formatLatex(annotation.textContent, isDisplay) : null;
+        };
+        target.isDisplayMode = isDisplayModeFormula;
+        return target;
+    }
+
+    function processFormulaFromElement(element) {
+        const allFormulas = element.querySelectorAll('.katex, .math-inline, .math-display, .katex-display, ms-katex, .container-rkuXQi, .math-block');
+        allFormulas.forEach((formula, index) => {
+            try {
+                let latexContent = null;
+                const target = getTarget(window.location.href);
+                if(target && target.getLatexString) {
+                    latexContent = target.getLatexString(formula);
+                }
+
+                if (latexContent) {
+                    // 选择复制逻辑：需要添加定界符
+                    // 判断显示模式
+                    const isDisplayMode = formula.classList.contains('math-display') ||
+                                    formula.classList.contains('katex-display') ||
+                                    formula.closest('.math-display') ||
+                                    formula.closest('.katex-display') ||
+                                    formula.closest('.ds-markdown-math') ||
+                                    formula.closest('.math-block');
+
+                    // 构造带定界符的文本
+                    let replacementText;
+                    if (isDisplayMode) {
+                        replacementText = '\n$$\n' + latexContent + '\n$$\n';
+                    } else {
+                        replacementText = '$' + latexContent + '$';
+                    }
+
+                    // 替换DOM用于复制
+                    const textNode = document.createTextNode(replacementText);
+                    let targetNode = formula;
+                    if (formula.closest('.katex-display')) targetNode = formula.closest('.katex-display');
+                    else if (formula.closest('.math-display')) targetNode = formula.closest('.math-display');
+                    else if (formula.closest('.math-block')) targetNode = formula.closest('.math-block');
+                    if (targetNode.parentNode) targetNode.parentNode.replaceChild(textNode, targetNode);
+                }
+            } catch (e) {}
+        });
+        return element.textContent || element.innerText || '';
+    }
+
+    function processFormulaContentFromFragment(fragment) {
+        if (!fragment) return '';
+        const workingFragment = fragment.cloneNode(true);
+        const tempDiv = document.createElement('div');
+        tempDiv.appendChild(workingFragment);
+        return processFormulaFromElement(tempDiv);
+    }
+
+    function setupFormulaHandlers() {
+        const target = getTarget(window.location.href);
+        if (!target) return;
+
+        const formulaElements = document.querySelectorAll(target.elementSelector);
+        if (formulaElements.length === 0) return;
+
+        formulaElements.forEach(element => {
+            if (element.hasAttribute('data-formula-handled')) return;
+            let parent = element.parentElement;
+            while (parent) {
+                if (parent.hasAttribute('data-formula-handled')) return;
+                parent = parent.parentElement;
+            }
+            element.setAttribute('data-formula-handled', 'true');
+
+            const latexString = target.getLatexString(element);
+            if (!latexString) return;
+
+            // 设置鼠标手势
+            element.style.cursor = 'pointer';
+
+            // 点击复制：【仅去除点击复制的$和$$】
+            element.addEventListener('click', function(e) {
+                if (latexString) {
+                    // latexString 已经是通过 formatLatex 清洗过的纯公式，不含定界符
+                    navigator.clipboard.writeText(latexString).then(() => {
+                        console.log(`已复制纯公式: ${latexString}`);
+                    }).catch(err => {
+                        console.error('复制失败', err);
+                    });
+                    e.stopPropagation();
+                    e.preventDefault();
+                }
+            });
+        });
+    }
+
+    // 监听复制事件 (Ctrl+C)
+    document.addEventListener('copy', async function(e) {
+        const selection = window.getSelection();
+        if (!selection || selection.isCollapsed) return;
+
+        const range = selection.getRangeAt(0);
+        const fragment = range.cloneContents();
+        const tempDiv = document.createElement('div');
+        tempDiv.appendChild(fragment.cloneNode(true));
+
+        const formulaElements = tempDiv.querySelectorAll('.katex, .math-inline, .math-display, .katex-display, ms-katex, .katex-html, .container-rkuXQi, .math-block');
+
+        if (formulaElements.length > 0) {
+            try {
+                e.preventDefault();
+                e.stopPropagation();
+                let processedText;
+
+                if (window.location.href.includes('gemini.google.com')) {
+                    const startKatex = closestKatex(range.startContainer);
+                    if (startKatex) range.setStartBefore(startKatex);
+                    const endKatex = closestKatex(range.endContainer);
+                    if (endKatex) range.setEndAfter(endKatex);
+                    const expandedFragment = range.cloneContents();
+                    katexReplaceWithTexGemini(expandedFragment); // 内部已配置为保留 $$
+                    processedText = expandedFragment.textContent;
+                    e.stopImmediatePropagation();
+                } else {
+                    processedText = processFormulaContentFromFragment(fragment); // 内部已配置为保留 $$
+                }
+
+                const success = await setClipboardToPlainText(processedText);
+                if (!success) await navigator.clipboard.writeText(processedText);
+                console.log('已复制内容（含定界符）');
+            } catch (error) {
+                console.error(error);
+            }
+        }
+    }, { capture: true, passive: false });
+
+    function handleButtonClick() {
+        setTimeout(async function() {
+            try {
+                const text = await navigator.clipboard.readText();
+                // 按钮复制通常期望是完整的Markdown格式，所以这里恢复为标准格式
+                let modifiedText = text.replace(/\$\$(.*?)\$\$/gs, (m, f) => `\n$$\n${f.trim()}\n$$\n`)
+                                     .replace(/\\\[(.*?)\\\]/gs, (m, f) => `\n$$\n${f.trim()}\n$$\n`)
+                                     .replace(/\\\((.*?)\\\)/gs, (m, f) => `$${f.trim()}$`);
+                if (modifiedText !== text) {
+                    await setClipboardToPlainText(modifiedText);
+                    console.log('按钮复制：已格式化（含定界符）');
+                }
+            } catch (err) {}
+        }, 100);
+    }
+
+    function setupButtonListener() {
+        const copyButtons = document.querySelectorAll('button[data-testid="action-bar-copy"], button:has(svg[data-testid="action-bar-copy"])');
+        if (copyButtons.length > 0) {
+            copyButtons.forEach(button => {
+                button.removeEventListener('click', handleButtonClick);
+                button.addEventListener('click', handleButtonClick);
+            });
+        }
+    }
+
+    function initialize() {
+        setupButtonListener();
+        setupFormulaHandlers();
+    }
+
+    function initializeForGemini() {
+        setupGeminiKatexHook();
+        const observer = new MutationObserver(function() {
+            if (!isGeminiKatexHooked) setupGeminiKatexHook();
+            initialize();
+        });
+        const container = document.body;
+        observer.observe(container, { childList: true, subtree: true });
+        initialize();
+    }
+
+    if (window.location.href.includes('gemini.google.com')) {
+        initializeForGemini();
+    } else {
+        initialize();
+        setInterval(initialize, 2000);
+    }
+
+})();
